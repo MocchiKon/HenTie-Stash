@@ -62,7 +62,8 @@ Use Lombok for constructors and simple getters/setters.
 Releases come from the **Release** workflow (`.github/workflows/release.yml`; Actions → Release → Run workflow).
 It builds and tests on Windows, and only then sets the version in `pom.xml` (its only place), commits "Release
 <version>", tags it and publishes both zips, with the commits since the previous release as notes. Tags are plain
-versions (`1.2`, no `v`): the update check compares them with the running version.
+versions (`1.2`, no `v`): the update check compares them with the running version. The E2E tests are never part of
+a release: the **E2E tests** workflow (`.github/workflows/e2e.yml`) runs them weekly and on demand.
 DB is `./db/mydbNew.db` (WAL). Neither the file nor `./db` must exist: `config/DatabaseDirectory` creates
 the folder (xerial fails with `SQLITE_CANTOPEN` on a missing parent) and Flyway builds the schema. Images
 live under `app.data-dir`, served at `/data/**`. `mock_server/` stands in for a real source — paste
