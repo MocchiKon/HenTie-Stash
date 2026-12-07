@@ -12,8 +12,8 @@ import java.util.stream.Stream;
 /**
  * Stands in for gallery-dl in every suite (the test profile's {@code app.gallery-dl.command}): a separate process,
  * started the way the real one is, that behaves as the fixture a suite writes says. Only the JDK, so it runs from the
- * test classes alone. Every call's arguments are recorded, and the cookies file it was given, so a suite can check
- * what the app asked for.
+ * test classes alone. Every call's arguments are recorded (a {@code --version} check's are not), and the cookies file
+ * it was given, so a suite can check what the app asked for.
  * <p>
  * Fixture keys ({@code <host>.<key>} wins over {@code <key>}, so one domain can behave differently):
  * <ul>
@@ -209,6 +209,12 @@ public final class FakeGalleryDl
 
     private static void record(Path dir, List<String> args) throws IOException
     {
+        // The app checks the version in the background whenever a context starts, at a moment no suite controls:
+        // counted, that check would shift every count and call number after it.
+        if (args.contains("--version"))
+        {
+            return;
+        }
         // The pid keeps two calls apart even when they start in the same millisecond.
         long count;
         try (Stream<Path> files = Files.list(dir))
