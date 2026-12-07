@@ -20,6 +20,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
@@ -93,6 +94,7 @@ class ComfyUiLauncherTest
         String cwd = launcher.status().console().stream().filter(line -> line.startsWith("cwd="))
                 .findFirst().orElseThrow().substring(4).strip();
         assertThat(Path.of(cwd).toRealPath()).isEqualTo(script.getParent().toRealPath());
+        awaitTheScriptsSleep(ProcessHandle.of(status.pid()).orElseThrow());
     }
 
     /** The script's process is a shell; the ComfyUI it runs is its child, and must not outlive it. */
@@ -103,7 +105,7 @@ class ComfyUiLauncherTest
         settings.put(SettingsService.COMFYUI_START_SCRIPT, longRunningScript().toString());
         launcher.start();
         ProcessHandle root = ProcessHandle.of(launcher.status().pid()).orElseThrow();
-        await(() -> root.descendants().findAny().isPresent());
+        awaitTheScriptsSleep(root);
         List<ProcessHandle> tree = root.descendants().toList();
 
         // WHEN
@@ -142,8 +144,7 @@ class ComfyUiLauncherTest
         libraryFree.countDown();
         long pid = launcher.status().pid();
         await(() -> settings.getOrDefault(SettingsService.COMFYUI_LAUNCHED, "").startsWith(pid + ":"));
-        // A child started after the tear-down listed the tree would outlive it and keep the folder in use.
-        await(() -> ProcessHandle.of(pid).orElseThrow().descendants().findAny().isPresent());
+        awaitTheScriptsSleep(ProcessHandle.of(pid).orElseThrow());
     }
 
     /** Another program may hold the library for good, and the app must still stop. */
@@ -165,6 +166,7 @@ class ComfyUiLauncherTest
         launcher.start();
         ProcessHandle root = ProcessHandle.of(launcher.status().pid()).orElseThrow();
         writing.await();
+        awaitTheScriptsSleep(root);
         try
         {
             // WHEN
@@ -290,6 +292,7 @@ class ComfyUiLauncherTest
             settings.put(SettingsService.COMFYUI_START_SCRIPT, longRunningScript().toString());
             launcher.start();
             assertThat(launcher.status().state()).isEqualTo(ComfyUiLauncher.State.STARTING);
+            awaitTheScriptsSleep(ProcessHandle.of(launcher.status().pid()).orElseThrow());
 
             // WHEN ComfyUI starts answering at the address.
             settings.put(SettingsService.COMFYUI_URL, comfy.url());
@@ -477,6 +480,19 @@ class ComfyUiLauncherTest
     private boolean launchRecordCleared()
     {
         return settings.getOrDefault(SettingsService.COMFYUI_LAUNCHED, "").isEmpty();
+    }
+
+    /**
+     * Awaited before anything stops a long-running script: a child the script starts after a stop listed the tree
+     * outlives the stop, and on Windows its folder, still in use, cannot be removed with the test's temporary folder.
+     * The sleeping child itself, not just any: on Windows the console host (conhost.exe) is a child from the start.
+     */
+    private static void awaitTheScriptsSleep(ProcessHandle root) throws InterruptedException
+    {
+        String sleeper = WINDOWS ? "ping" : "sleep";
+        await(() -> Stream.concat(Stream.of(root), root.descendants()).anyMatch(process -> process.info().command()
+                .map(command -> Path.of(command).getFileName().toString().toLowerCase(Locale.ROOT).startsWith(sleeper))
+                .orElse(false)));
     }
 
     private static void await(BooleanSupplier condition) throws InterruptedException
