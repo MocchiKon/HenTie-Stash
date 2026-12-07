@@ -1,0 +1,244 @@
+# One-click release: Actions → Release → Run workflow.
+#
+# Builds and tests the chosen branch (main by default) on Windows, since only a Windows build makes the exe and the
+# bundled runtime of the Windows zip. Only if that passes: commits the version to pom.xml ("Release <version>"),
+# tags it and publishes a GitHub release with both zips and the commits since the previous release as its notes.
+# Nothing is pushed until the build has passed, and the push fails (releasing nothing) if the branch moved meanwhile.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: >-
+          Version, e.g. 1.2. Empty: the version in pom.xml if it is newer than the latest release,
+          otherwise the next one after it (1.1 → 1.2).
+        type: string
+        required: false
+        default: ''
+      draft:
+        description: Save as a draft, to edit the notes before publishing it
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Dry run: build and test only, no commit, tag or release (the zips are kept on the run page)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# A second click waits for the first run instead of racing it for the same version.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # every tag and commit: the latest release and the notes since it
+
+      # The Windows zip's runtime is made by jlink from this JDK.
+      - name: Set up Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Read the version in pom.xml
+        id: pom
+        shell: pwsh
+        run: |
+          $out = ./mvnw.cmd -B -q help:evaluate "-Dexpression=project.version" -DforceStdout
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = "$($out | Select-Object -Last 1)".Trim()
+          if ($version -notmatch '^[0-9A-Za-z][0-9A-Za-z.-]*$') {
+            Write-Output "::error::Could not read the version in pom.xml (got '$version')."
+            exit 1
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Pick the version and write the notes
+        id: version
+        env:
+          REQUESTED: ${{ inputs.version }}
+          POM_VERSION: ${{ steps.pom.outputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" != branch ]; then
+            echo "::error::Run this workflow on a branch, not on a tag."
+            exit 1
+          fi
+
+          # Release tags are plain versions (1.0, 1.1), the form the app's update check compares.
+          plain='^[0-9]+(\.[0-9]+)*$'
+          latest=$(git tag --list | grep -E "$plain" | sort -V | tail -n 1 || true)
+          newer_than_latest() {
+            [ -z "$latest" ] || { [ "$1" != "$latest" ] && [ "$(printf '%s\n%s\n' "$latest" "$1" | sort -V | tail -n 1)" = "$1" ]; }
+          }
+
+          requested=$(printf '%s' "$REQUESTED" | tr -d '[:space:]')
+          requested=${requested#v}
+          if [ -n "$requested" ]; then
+            version=$requested
+          elif [[ $POM_VERSION =~ $plain ]] && newer_than_latest "$POM_VERSION"; then
+            version=$POM_VERSION
+          elif [ -n "$latest" ]; then
+            # Next after the latest release: its last number + 1.
+            last=${latest##*.}
+            if [ "$last" = "$latest" ]; then version=$((last + 1)); else version="${latest%.*}.$((last + 1))"; fi
+          else
+            echo "::error::pom.xml has version '$POM_VERSION' and there is no release yet: type the version to release."
+            exit 1
+          fi
+
+          if ! [[ $version =~ $plain ]]; then
+            echo "::error::'$version' is not a version like 1.2 (numbers and dots only)."
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$version" >/dev/null; then
+            echo "::error::Version $version is already released (tag $version exists)."
+            exit 1
+          fi
+          if ! newer_than_latest "$version"; then
+            echo "::error::Version $version is not newer than the latest release, $latest: the app would not offer it as an update."
+            exit 1
+          fi
+
+          # The notes: every commit since the latest release, the version bumps left out.
+          notes="$RUNNER_TEMP/notes.md"
+          {
+            git log --no-merges --format='- %s' ${latest:+"$latest..HEAD"} \
+              | grep -v -x -E -e '- Release [0-9]+(\.[0-9]+)*' -e '- bump version' || true
+            if [ -n "$latest" ]; then
+              echo
+              echo "**Full changelog**: https://github.com/$GH_REPO/compare/$latest...$version"
+            fi
+          } > "$notes"
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "notes=$notes" >> "$GITHUB_OUTPUT"
+          echo "Releasing $version (pom.xml: $POM_VERSION, latest release: ${latest:-none})"
+          cat "$notes"
+
+      - name: Set the version in pom.xml
+        if: steps.version.outputs.version != steps.pom.outputs.version
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          ./mvnw.cmd -B -q versions:set "-DnewVersion=$env:VERSION" -DgenerateBackupPoms=false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Runs every test (not the e2e ones) and builds both zips.
+      - name: Build and test
+        shell: pwsh
+        run: |
+          ./mvnw.cmd -B --no-transfer-progress clean package -PpackageForRelease
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check the zips
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -l target/*.zip
+          for zip in "target/HenTie-$VERSION-all-platforms.zip" "target/HenTie-$VERSION-windows.zip"; do
+            [ -s "$zip" ] || { echo "::error::$zip was not built."; exit 1; }
+          done
+
+      - name: Keep the all-platforms zip (dry run)
+        if: inputs.dry_run
+        uses: actions/upload-artifact@v7
+        with:
+          path: target/HenTie-${{ steps.version.outputs.version }}-all-platforms.zip
+          archive: false
+          retention-days: 7
+
+      - name: Keep the Windows zip (dry run)
+        if: inputs.dry_run
+        uses: actions/upload-artifact@v7
+        with:
+          path: target/HenTie-${{ steps.version.outputs.version }}-windows.zip
+          archive: false
+          retention-days: 7
+
+      - name: Commit the version and push the tag
+        id: push
+        if: ${{ !inputs.dry_run }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git diff --quiet -- pom.xml; then
+            git add pom.xml
+            git commit -m "Release $VERSION"
+          fi
+          git tag "$VERSION"
+          # Both or neither: if the branch got a new commit during the build, nothing is pushed.
+          if ! git push --atomic origin "HEAD:refs/heads/$BRANCH" "refs/tags/$VERSION"; then
+            echo "::error::Could not push to $BRANCH (did it get a new commit during the build?). Nothing was released: run the workflow again."
+            exit 1
+          fi
+
+      - name: Publish the release
+        if: ${{ !inputs.dry_run }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          NOTES: ${{ steps.version.outputs.notes }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          draft=--draft=false
+          if [ "$DRAFT" = true ]; then draft=--draft; fi
+          gh release create "$VERSION" \
+            "target/HenTie-$VERSION-all-platforms.zip" \
+            "target/HenTie-$VERSION-windows.zip" \
+            --title "$VERSION" --notes-file "$NOTES" --verify-tag "$draft"
+
+      # A release that failed (an upload broke off) takes its tag with it, so running the workflow again releases
+      # the same version. The "Release <version>" commit stays; the next run finds that version in pom.xml.
+      - name: Undo the tag if publishing failed
+        if: failure() && steps.push.outcome == 'success'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release delete "$VERSION" --yes --cleanup-tag 2>/dev/null || git push origin ":refs/tags/$VERSION" || true
+          echo "::warning::Publishing failed, so tag $VERSION was removed. Run the workflow again to release $VERSION."
+
+      - name: Summary
+        if: success()
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          NOTES: ${{ steps.version.outputs.notes }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          {
+            if [ "$DRY_RUN" = true ]; then
+              echo "## Dry run: $VERSION would be released with these notes"
+              echo "Nothing was committed, tagged or released. The zips are under **Artifacts** below."
+            elif [ "$DRAFT" = true ]; then
+              echo "## Draft release [$VERSION](https://github.com/$GH_REPO/releases) saved: edit the notes, then publish it"
+            else
+              echo "## Released [$VERSION](https://github.com/$GH_REPO/releases/tag/$VERSION)"
+            fi
+            echo
+            cat "$NOTES"
+          } >> "$GITHUB_STEP_SUMMARY"
